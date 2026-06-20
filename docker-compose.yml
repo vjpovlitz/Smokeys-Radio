@@ -5,5 +5,23 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      # Reach the shared dcr-db Postgres by its service alias on ghl_api_default.
+      # Overrides SMOKEYS_DB_HOST from .env (which targets the Tailscale IP for
+      # host-based / non-Docker runs).
+      SMOKEYS_DB_HOST: db
+      SMOKEYS_DB_PORT: "5432"
+      SMOKEYS_DB_SSLMODE: disable
     volumes:
       - ./logs:/app/logs
+      # YouTube cookies (Netscape cookies.txt) to bypass the datacenter-IP
+      # "Sign in to confirm you're not a bot" challenge. Mounted read-write so
+      # yt-dlp can refresh / rotate the cookies back to the file on close.
+      - ./cookies.txt:/app/cookies.txt
+    networks:
+      - dcr
+
+networks:
+  dcr:
+    external: true
+    name: ghl_api_default

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quick read-only inspector for the SmokeysRadio database.
+"""Quick read-only inspector for the smokeys_radio PostgreSQL database.
 
 Usage:
     python scripts/inspect_db.py              # show last 20 plays + last 20 commands
@@ -7,16 +7,38 @@ Usage:
     python scripts/inspect_db.py commands 50  # last 50 commands
     python scripts/inspect_db.py top          # /topsongs and /topusers preview
     python scripts/inspect_db.py raw          # raw row counts per table
+
+Reads the same env vars as the bot (see .env.example). Honors a .env file in
+the project root.
 """
 import os
 import sys
 
-import pyodbc
+import psycopg
+from dotenv import load_dotenv
 
-CONN = os.getenv(
-    "SMOKEYS_DB_CONN",
-    "DRIVER={ODBC Driver 17 for SQL Server};SERVER=localhost;DATABASE=SmokeysRadio;Trusted_Connection=yes;",
-)
+# Load .env from the project root (parent of scripts/) then this dir.
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(_ROOT, ".env"))
+
+
+def _conn_str():
+    raw = os.getenv("SMOKEYS_DB_CONN")
+    if raw:
+        return raw
+    host = os.getenv("SMOKEYS_DB_HOST", os.getenv("PGHOST", "localhost"))
+    port = os.getenv("SMOKEYS_DB_PORT", os.getenv("PGPORT", "5432"))
+    name = os.getenv("SMOKEYS_DB_NAME", os.getenv("PGDATABASE", "smokeys_radio"))
+    user = os.getenv("SMOKEYS_DB_USER", os.getenv("PGUSER", "smokeys"))
+    password = os.getenv("SMOKEYS_DB_PASSWORD", os.getenv("PGPASSWORD"))
+    sslmode = os.getenv("SMOKEYS_DB_SSLMODE", "disable")
+    parts = [f"host={host}", f"port={port}", f"dbname={name}", f"user={user}", f"sslmode={sslmode}"]
+    if password:
+        parts.append(f"password={password}")
+    return " ".join(parts)
+
+
+CONN = _conn_str()
 
 
 def _print_table(headers, rows):
@@ -34,14 +56,15 @@ def _print_table(headers, rows):
 def show_plays(cur, limit):
     cur.execute(
         f"""
-        SELECT TOP ({limit})
+        SELECT
             p.play_id, p.played_at, COALESCE(u.display_name, u.username) AS who,
             s.title, s.uploader, p.source, p.extraction_method,
             p.outcome, p.listened_seconds, s.duration_seconds, p.search_query
-        FROM dbo.plays p
-        JOIN dbo.songs s ON s.song_id = p.song_id
-        JOIN dbo.users u ON u.discord_user_id = p.user_id
+        FROM plays p
+        JOIN songs s ON s.song_id = p.song_id
+        JOIN users u ON u.discord_user_id = p.user_id
         ORDER BY p.played_at DESC
+        LIMIT {limit}
         """
     )
     rows = [
@@ -59,12 +82,13 @@ def show_plays(cur, limit):
 def show_commands(cur, limit):
     cur.execute(
         f"""
-        SELECT TOP ({limit})
+        SELECT
             c.command_id, c.executed_at, COALESCE(u.display_name, u.username) AS who,
             c.command_name, c.success, c.args, c.error_message
-        FROM dbo.commands c
-        JOIN dbo.users u ON u.discord_user_id = c.user_id
+        FROM commands c
+        JOIN users u ON u.discord_user_id = c.user_id
         ORDER BY c.executed_at DESC
+        LIMIT {limit}
         """
     )
     rows = [
@@ -80,11 +104,12 @@ def show_top(cur):
     print("\n=== Top songs (all-time) ===")
     cur.execute(
         """
-        SELECT TOP 10 s.title, s.uploader, COUNT(*) AS plays,
+        SELECT s.title, s.uploader, COUNT(*) AS plays,
             SUM(CASE WHEN p.outcome = 'completed' THEN 1 ELSE 0 END) AS completed,
             SUM(CASE WHEN p.outcome = 'skipped'   THEN 1 ELSE 0 END) AS skipped
-        FROM dbo.plays p JOIN dbo.songs s ON s.song_id = p.song_id
+        FROM plays p JOIN songs s ON s.song_id = p.song_id
         GROUP BY s.title, s.uploader ORDER BY plays DESC
+        LIMIT 10
         """
     )
     _print_table(["title", "uploader", "plays", "completed", "skipped"],
@@ -93,9 +118,10 @@ def show_top(cur):
     print("\n=== Top users (all-time) ===")
     cur.execute(
         """
-        SELECT TOP 10 COALESCE(u.display_name, u.username) AS who, COUNT(*) AS plays
-        FROM dbo.plays p JOIN dbo.users u ON u.discord_user_id = p.user_id
+        SELECT COALESCE(u.display_name, u.username) AS who, COUNT(*) AS plays
+        FROM plays p JOIN users u ON u.discord_user_id = p.user_id
         GROUP BY u.display_name, u.username ORDER BY plays DESC
+        LIMIT 10
         """
     )
     _print_table(["user", "plays"], [(r[0], r[1]) for r in cur.fetchall()])
@@ -103,13 +129,14 @@ def show_top(cur):
     print("\n=== Most-skipped songs (>=3 plays) ===")
     cur.execute(
         """
-        SELECT TOP 10 s.title,
+        SELECT s.title,
             COUNT(*) AS plays,
             SUM(CASE WHEN p.outcome = 'skipped' THEN 1 ELSE 0 END) AS skips,
             CAST(100.0 * SUM(CASE WHEN p.outcome = 'skipped' THEN 1 ELSE 0 END) / COUNT(*) AS INT) AS skip_pct
-        FROM dbo.plays p JOIN dbo.songs s ON s.song_id = p.song_id
+        FROM plays p JOIN songs s ON s.song_id = p.song_id
         GROUP BY s.title HAVING COUNT(*) >= 3
         ORDER BY skip_pct DESC, plays DESC
+        LIMIT 10
         """
     )
     _print_table(["title", "plays", "skips", "skip%"],
@@ -119,14 +146,14 @@ def show_top(cur):
 def show_counts(cur):
     print("\n=== Row counts ===")
     for t in ("users", "guilds", "songs", "plays", "commands"):
-        cur.execute(f"SELECT COUNT(*) FROM dbo.{t}")
+        cur.execute(f"SELECT COUNT(*) FROM {t}")
         print(f"  {t:<10} {cur.fetchone()[0]}")
 
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "default"
     n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
-    with pyodbc.connect(CONN) as c:
+    with psycopg.connect(CONN) as c:
         cur = c.cursor()
         if cmd == "plays":
             show_plays(cur, n)

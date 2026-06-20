@@ -1,5 +1,5 @@
 discord.py[voice]>=2.6.0
 python-dotenv>=1.0.0
-yt-dlp>=2024.01.01
+yt-dlp[default]>=2026.06.09  # [default] bundles yt-dlp-ejs (YouTube JS challenge solver)
 PyNaCl>=1.5.0  # For voice support
-pyodbc>=5.0.0  # SQL Server stats logging
+psycopg[binary]>=3.1.0  # PostgreSQL stats logging

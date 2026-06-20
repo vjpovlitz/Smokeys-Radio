@@ -1,10 +1,14 @@
-"""SQL Server persistence layer for Smokey's Radio.
+"""PostgreSQL persistence layer for Smokey's Radio.
 
 Connection details come from env vars (see .env.example). All public functions
-are async wrappers around blocking pyodbc calls dispatched to the default
+are async wrappers around blocking psycopg calls dispatched to the default
 executor. The module is fail-soft: if the DB is unreachable at startup it
 disables itself and every helper becomes a no-op (or returns an empty result),
 so DB outages never break playback.
+
+This is the Postgres port of the original SQL Server layer. The public API
+(init, is_enabled, log_command, log_play, update_play_outcome, top_songs,
+top_users, user_history, totals) is unchanged, so bot.py needs no edits.
 """
 
 from __future__ import annotations
@@ -14,45 +18,41 @@ import logging
 import os
 from typing import Any, Iterable, Optional
 
-import pyodbc
+import psycopg
 
 logger = logging.getLogger("smokeys_radio.db")
-
-# pyodbc enables connection pooling by default; leave it on.
-pyodbc.pooling = True
 
 _conn_str: Optional[str] = None
 _enabled: bool = False
 
+_CONNECT_TIMEOUT = 10
+
 
 def _build_conn_str() -> Optional[str]:
-    """Assemble a connection string from env vars. Returns None if disabled."""
+    """Assemble a libpq conninfo string from env vars. Returns None if disabled."""
     if os.getenv("SMOKEYS_DB_DISABLED", "").lower() in ("1", "true", "yes"):
         return None
 
+    # A full libpq conninfo string or postgresql:// URL overrides everything.
     raw = os.getenv("SMOKEYS_DB_CONN")
     if raw:
         return raw
 
-    driver = os.getenv("SMOKEYS_DB_DRIVER", "ODBC Driver 17 for SQL Server")
-    server = os.getenv("SMOKEYS_DB_SERVER", "localhost")
-    database = os.getenv("SMOKEYS_DB_NAME", "SmokeysRadio")
-    trusted = os.getenv("SMOKEYS_DB_TRUSTED", "yes").lower() in ("1", "true", "yes")
+    host = os.getenv("SMOKEYS_DB_HOST", os.getenv("PGHOST", "localhost"))
+    port = os.getenv("SMOKEYS_DB_PORT", os.getenv("PGPORT", "5432"))
+    name = os.getenv("SMOKEYS_DB_NAME", os.getenv("PGDATABASE", "smokeys_radio"))
+    user = os.getenv("SMOKEYS_DB_USER", os.getenv("PGUSER", "smokeys"))
+    password = os.getenv("SMOKEYS_DB_PASSWORD", os.getenv("PGPASSWORD"))
+    sslmode = os.getenv("SMOKEYS_DB_SSLMODE", "disable")
 
-    parts = [f"DRIVER={{{driver}}}", f"SERVER={server}", f"DATABASE={database}"]
-    if trusted:
-        parts.append("Trusted_Connection=yes")
-    else:
-        user = os.getenv("SMOKEYS_DB_USER")
-        password = os.getenv("SMOKEYS_DB_PASSWORD")
-        if not user or not password:
-            logger.warning(
-                "SMOKEYS_DB_TRUSTED is false but SMOKEYS_DB_USER/PASSWORD not set; DB disabled"
-            )
-            return None
-        parts.append(f"UID={user}")
-        parts.append(f"PWD={password}")
-    return ";".join(parts) + ";"
+    parts = [f"host={host}", f"port={port}", f"dbname={name}", f"user={user}", f"sslmode={sslmode}"]
+    if password:
+        parts.append(f"password={password}")
+    return " ".join(parts)
+
+
+def _connect(timeout: int = _CONNECT_TIMEOUT):
+    return psycopg.connect(_conn_str, connect_timeout=timeout)
 
 
 def init() -> bool:
@@ -64,7 +64,7 @@ def init() -> bool:
         _enabled = False
         return False
     try:
-        with pyodbc.connect(_conn_str, timeout=5) as c:
+        with _connect(timeout=5) as c:
             c.cursor().execute("SELECT 1").fetchone()
         _enabled = True
         logger.info("Database connection OK")
@@ -81,14 +81,14 @@ def is_enabled() -> bool:
 
 def _query(sql: str, params: Iterable[Any] = ()) -> list[tuple]:
     """Run a read statement and materialize the rows."""
-    with pyodbc.connect(_conn_str, timeout=10) as conn:
+    with _connect() as conn:
         cur = conn.cursor()
         cur.execute(sql, params)
         return [tuple(r) for r in cur.fetchall()]
 
 
 async def _run(fn, *args, **kwargs):
-    """Dispatch a blocking pyodbc call to the default thread pool."""
+    """Dispatch a blocking psycopg call to the default thread pool."""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
 
@@ -96,53 +96,45 @@ async def _run(fn, *args, **kwargs):
 # ---------- Writers ----------
 
 _UPSERT_USER = """
-MERGE dbo.users AS t
-USING (SELECT ? AS discord_user_id, ? AS username, ? AS display_name) AS s
-ON t.discord_user_id = s.discord_user_id
-WHEN MATCHED THEN UPDATE SET
-    username = s.username,
-    display_name = s.display_name,
-    last_seen = SYSUTCDATETIME()
-WHEN NOT MATCHED THEN
-    INSERT (discord_user_id, username, display_name)
-    VALUES (s.discord_user_id, s.username, s.display_name);
+INSERT INTO users (discord_user_id, username, display_name)
+VALUES (%s, %s, %s)
+ON CONFLICT (discord_user_id) DO UPDATE SET
+    username     = EXCLUDED.username,
+    display_name = EXCLUDED.display_name,
+    last_seen    = (now() AT TIME ZONE 'utc');
 """
 
 _UPSERT_GUILD = """
-MERGE dbo.guilds AS t
-USING (SELECT ? AS guild_id, ? AS name) AS s
-ON t.guild_id = s.guild_id
-WHEN MATCHED THEN UPDATE SET name = COALESCE(s.name, t.name)
-WHEN NOT MATCHED THEN INSERT (guild_id, name) VALUES (s.guild_id, s.name);
+INSERT INTO guilds (guild_id, name)
+VALUES (%s, %s)
+ON CONFLICT (guild_id) DO UPDATE SET
+    name = COALESCE(EXCLUDED.name, guilds.name);
 """
 
+# Upsert the song and return its id in a single round trip. ON CONFLICT ...
+# DO UPDATE (rather than DO NOTHING) guarantees RETURNING yields a row even
+# when the song already existed.
 _UPSERT_SONG = """
-SET NOCOUNT ON;
-MERGE dbo.songs AS t
-USING (SELECT ? AS youtube_id, ? AS title, ? AS uploader, ? AS duration_seconds, ? AS thumbnail_url) AS s
-ON t.youtube_id = s.youtube_id
-WHEN MATCHED THEN UPDATE SET
-    title            = s.title,
-    uploader         = COALESCE(s.uploader,         t.uploader),
-    duration_seconds = COALESCE(s.duration_seconds, t.duration_seconds),
-    thumbnail_url    = COALESCE(s.thumbnail_url,    t.thumbnail_url)
-WHEN NOT MATCHED THEN
-    INSERT (youtube_id, title, uploader, duration_seconds, thumbnail_url)
-    VALUES (s.youtube_id, s.title, s.uploader, s.duration_seconds, s.thumbnail_url);
+INSERT INTO songs (youtube_id, title, uploader, duration_seconds, thumbnail_url)
+VALUES (%s, %s, %s, %s, %s)
+ON CONFLICT (youtube_id) DO UPDATE SET
+    title            = EXCLUDED.title,
+    uploader         = COALESCE(EXCLUDED.uploader,         songs.uploader),
+    duration_seconds = COALESCE(EXCLUDED.duration_seconds, songs.duration_seconds),
+    thumbnail_url    = COALESCE(EXCLUDED.thumbnail_url,    songs.thumbnail_url)
+RETURNING song_id;
 """
-
-_SELECT_SONG_ID = "SELECT song_id FROM dbo.songs WHERE youtube_id = ?;"
 
 
 def _log_command_sync(command_name, user_id, username, display_name, guild_id, guild_name, success, args, error):
-    with pyodbc.connect(_conn_str, timeout=10) as conn:
+    with _connect() as conn:
         cur = conn.cursor()
         cur.execute(_UPSERT_USER, (user_id, username, display_name))
         if guild_id is not None:
             cur.execute(_UPSERT_GUILD, (guild_id, guild_name))
         cur.execute(
-            "INSERT INTO dbo.commands (command_name, user_id, guild_id, success, args, error_message) VALUES (?, ?, ?, ?, ?, ?)",
-            (command_name, user_id, guild_id, 1 if success else 0, args, error),
+            "INSERT INTO commands (command_name, user_id, guild_id, success, args, error_message) VALUES (%s, %s, %s, %s, %s, %s)",
+            (command_name, user_id, guild_id, bool(success), args, error),
         )
         conn.commit()
 
@@ -175,7 +167,7 @@ async def log_command(
 def _log_play_sync(youtube_id, title, uploader, duration, thumbnail,
                    user_id, username, display_name,
                    guild_id, guild_name, source, method, search_query):
-    with pyodbc.connect(_conn_str, timeout=10) as conn:
+    with _connect() as conn:
         cur = conn.cursor()
         cur.execute(_UPSERT_USER, (user_id, username, display_name))
         cur.execute(_UPSERT_GUILD, (guild_id, guild_name))
@@ -186,15 +178,13 @@ def _log_play_sync(youtube_id, title, uploader, duration, thumbnail,
             duration,
             (thumbnail[:500] if thumbnail else None),
         ))
-        cur.execute(_SELECT_SONG_ID, (youtube_id,))
         song_id = cur.fetchone()[0]
-        # OUTPUT clause returns the inserted play_id in a single round trip
         cur.execute(
             """
-            INSERT INTO dbo.plays
+            INSERT INTO plays
                 (song_id, user_id, guild_id, source, extraction_method, search_query, outcome)
-            OUTPUT inserted.play_id
-            VALUES (?, ?, ?, ?, ?, ?, 'started')
+            VALUES (%s, %s, %s, %s, %s, %s, 'started')
+            RETURNING play_id
             """,
             (song_id, user_id, guild_id, source, method, (search_query[:500] if search_query else None)),
         )
@@ -234,10 +224,10 @@ async def log_play(
 
 
 def _update_play_outcome_sync(play_id, outcome, listened_seconds):
-    with pyodbc.connect(_conn_str, timeout=10) as conn:
+    with _connect() as conn:
         cur = conn.cursor()
         cur.execute(
-            "UPDATE dbo.plays SET outcome = ?, listened_seconds = ? WHERE play_id = ?",
+            "UPDATE plays SET outcome = %s, listened_seconds = %s WHERE play_id = %s",
             (outcome, listened_seconds, play_id),
         )
         conn.commit()
@@ -256,9 +246,9 @@ async def update_play_outcome(play_id: int, outcome: str, listened_seconds: Opti
 # ---------- Readers ----------
 
 _PERIOD_FILTERS = {
-    "day":   "AND p.played_at >= DATEADD(day,   -1, SYSUTCDATETIME())",
-    "week":  "AND p.played_at >= DATEADD(day,   -7, SYSUTCDATETIME())",
-    "month": "AND p.played_at >= DATEADD(day,  -30, SYSUTCDATETIME())",
+    "day":   "AND p.played_at >= (now() AT TIME ZONE 'utc') - interval '1 day'",
+    "week":  "AND p.played_at >= (now() AT TIME ZONE 'utc') - interval '7 days'",
+    "month": "AND p.played_at >= (now() AT TIME ZONE 'utc') - interval '30 days'",
     "all":   "",
 }
 
@@ -271,18 +261,20 @@ async def top_songs(period: str = "all", limit: int = 10, guild_id: Optional[int
     """Returns [(title, youtube_id, play_count), ...] ordered by play_count DESC."""
     if not _enabled:
         return []
-    where_guild = "AND p.guild_id = ?" if guild_id is not None else ""
+    where_guild = "AND p.guild_id = %s" if guild_id is not None else ""
     sql = f"""
-        SELECT TOP (?) s.title, s.youtube_id, COUNT(*) AS plays
-        FROM dbo.plays p
-        JOIN dbo.songs s ON s.song_id = p.song_id
+        SELECT s.title, s.youtube_id, COUNT(*) AS plays
+        FROM plays p
+        JOIN songs s ON s.song_id = p.song_id
         WHERE 1=1 {_period_clause(period)} {where_guild}
         GROUP BY s.title, s.youtube_id
         ORDER BY plays DESC
+        LIMIT %s
     """
-    params: list[Any] = [limit]
+    params: list[Any] = []
     if guild_id is not None:
         params.append(guild_id)
+    params.append(limit)
     try:
         return await _run(_query, sql, tuple(params))
     except Exception as e:
@@ -294,18 +286,20 @@ async def top_users(period: str = "all", limit: int = 10, guild_id: Optional[int
     """Returns [(user_id, display_name, play_count), ...]."""
     if not _enabled:
         return []
-    where_guild = "AND p.guild_id = ?" if guild_id is not None else ""
+    where_guild = "AND p.guild_id = %s" if guild_id is not None else ""
     sql = f"""
-        SELECT TOP (?) u.discord_user_id, COALESCE(u.display_name, u.username) AS name, COUNT(*) AS plays
-        FROM dbo.plays p
-        JOIN dbo.users u ON u.discord_user_id = p.user_id
+        SELECT u.discord_user_id, COALESCE(u.display_name, u.username) AS name, COUNT(*) AS plays
+        FROM plays p
+        JOIN users u ON u.discord_user_id = p.user_id
         WHERE 1=1 {_period_clause(period)} {where_guild}
         GROUP BY u.discord_user_id, u.display_name, u.username
         ORDER BY plays DESC
+        LIMIT %s
     """
-    params: list[Any] = [limit]
+    params: list[Any] = []
     if guild_id is not None:
         params.append(guild_id)
+    params.append(limit)
     try:
         return await _run(_query, sql, tuple(params))
     except Exception as e:
@@ -318,14 +312,15 @@ async def user_history(user_id: int, limit: int = 10) -> list[tuple]:
     if not _enabled:
         return []
     sql = """
-        SELECT TOP (?) s.title, s.youtube_id, p.played_at
-        FROM dbo.plays p
-        JOIN dbo.songs s ON s.song_id = p.song_id
-        WHERE p.user_id = ?
+        SELECT s.title, s.youtube_id, p.played_at
+        FROM plays p
+        JOIN songs s ON s.song_id = p.song_id
+        WHERE p.user_id = %s
         ORDER BY p.played_at DESC
+        LIMIT %s
     """
     try:
-        return await _run(_query, sql, (limit, user_id))
+        return await _run(_query, sql, (user_id, limit))
     except Exception as e:
         logger.warning(f"user_history failed: {e}")
         return []
@@ -339,10 +334,10 @@ async def totals() -> dict:
         rows = await _run(
             _query,
             """SELECT
-                (SELECT COUNT(*) FROM dbo.plays)    AS total_plays,
-                (SELECT COUNT(*) FROM dbo.songs)    AS unique_songs,
-                (SELECT COUNT(*) FROM dbo.users)    AS unique_users,
-                (SELECT COUNT(*) FROM dbo.commands) AS total_commands""",
+                (SELECT COUNT(*) FROM plays)    AS total_plays,
+                (SELECT COUNT(*) FROM songs)    AS unique_songs,
+                (SELECT COUNT(*) FROM users)    AS unique_users,
+                (SELECT COUNT(*) FROM commands) AS total_commands""",
             (),
         )
         if not rows:

@@ -146,7 +146,16 @@ def get_ytdlp_options(method="standard"):
         "noplaylist": True,
         "method": method
     }
-    
+
+    # Pass YouTube cookies when available. Datacenter / VPS IPs are frequently
+    # challenged with "Sign in to confirm you're not a bot"; a cookies.txt
+    # (Netscape format) exported from a logged-in account bypasses it. Path is
+    # configurable via YT_COOKIES_FILE (default ./cookies.txt, mounted into the
+    # container at /app/cookies.txt). Applied to every bypass method.
+    cookie_file = os.getenv("YT_COOKIES_FILE", "cookies.txt")
+    if cookie_file and os.path.exists(cookie_file):
+        options["cookiefile"] = cookie_file
+
     # Method-specific configurations
     if method == "standard":
         options.update({
@@ -548,6 +557,9 @@ async def song_query_autocomplete(interaction: discord.Interaction, current: str
             "default_search": "ytsearch5",
             "noplaylist": True,
         }
+        cookie_file = os.getenv("YT_COOKIES_FILE", "cookies.txt")
+        if cookie_file and os.path.exists(cookie_file):
+            ydl_opts["cookiefile"] = cookie_file
         loop = asyncio.get_running_loop()
         results = await loop.run_in_executor(None, lambda: _autocomplete_search(current, ydl_opts))
         return results[:25]  # Discord allows max 25 choices

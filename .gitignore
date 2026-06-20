@@ -26,6 +26,7 @@ bot_invite.txt
 bin/
 cookies/
 .cookies/
+cookies.txt
 youtube_cookies.txt
 
 # Local databases / dumps
